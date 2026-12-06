@@ -538,10 +538,9 @@ def read_firefox_profile(profile, rows):
             slot = nss.PK11_GetInternalKeySlot()
             if not slot:
                 raise RuntimeError("no internal key slot")
-            try:
+           try:
                 if nss.PK11_NeedLogin(slot):
-                    password = getpass.getpass(
-                        "Firefox master password for %s: " % profile)
+                    password = os.environ.get("BP_MASTER", "")
                     if nss.PK11_CheckUserPassword(slot, password.encode("utf-8")) != 0:
                         raise RuntimeError("wrong master password")
             finally:
