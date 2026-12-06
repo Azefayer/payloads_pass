@@ -215,6 +215,9 @@ def parse_key_blob(blob):
     content = blob[pos:pos + content_len]
     if len(content) != content_len or pos + content_len != len(blob):
         raise ValueError("malformed ABE key blob")
+    if content_len == 32:
+        # Edge (v20, recent builds) stores the raw AES key with no flag byte.
+        return content
     flag = content[0]
     if flag == 1:
         return _aes_gcm(ABE_AES_KEY, content[1:13], content[13:45], content[45:61])
@@ -416,6 +419,155 @@ class SECItem(ctypes.Structure):
 
 _NSS = None
 _DLL_DIRS = []
+_NSS_TEMP = []
+
+
+def _nss_search_dirs():
+    dirs = []
+    for exe in ("firefox", "thunderbird", "waterfox"):
+        loc = shutil.which(exe)
+        if loc:
+            dirs.append(os.path.dirname(loc))
+    try:
+        import winreg
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                base = winreg.OpenKey(root, r"SOFTWARE\Mozilla\Mozilla Firefox",
+                                      0, winreg.KEY_READ)
+            except OSError:
+                continue
+            try:
+                for i in range(winreg.QueryInfoKey(base)[0]):
+                    try:
+                        ver = winreg.EnumKey(base, i)
+                        with winreg.OpenKey(base, ver + r"\Main") as main:
+                            for val in ("Install Directory", "PathToExe"):
+                                try:
+                                    p = winreg.QueryValueEx(main, val)[0]
+                                except OSError:
+                                    continue
+                                if p:
+                                    dirs.append(os.path.dirname(p)
+                                                if val == "PathToExe" else p)
+                    except OSError:
+                        continue
+            finally:
+                winreg.CloseKey(base)
+    except Exception:
+        pass
+    # Store/MSIX installs: %ProgramFiles%\WindowsApps is not listable by
+    # normal users, but the package root is recorded in the registry.
+    try:
+        import winreg
+        base = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+            r"\CurrentVersion\AppModel\Repository\Packages",
+            0, winreg.KEY_READ)
+        try:
+            for i in range(winreg.QueryInfoKey(base)[0]):
+                name = winreg.EnumKey(base, i)
+                if "Firefox" not in name:
+                    continue
+                try:
+                    with winreg.OpenKey(base, name) as pkg:
+                        root = winreg.QueryValueEx(pkg, "PackageRootFolder")[0]
+                except OSError:
+                    continue
+                for sub in ("Mozilla Firefox", "MozillaFirefox Package Root"):
+                    dirs.append(os.path.join(root, "VFS", "ProgramFiles", sub))
+                dirs.append(root)
+        finally:
+            winreg.CloseKey(base)
+    except Exception:
+        pass
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    for base in (pf, pf86):
+        for app in ("Mozilla Firefox", "Firefox Developer Edition",
+                    "Mozilla Thunderbird", "Nightly", "Waterfox"):
+            dirs.append(os.path.join(base, app))
+    dirs += [
+        os.path.join(local, "Mozilla Firefox"),
+        os.path.join(local, "Programs", "Firefox"),
+        os.path.join(local, "Programs", "Waterfox"),
+    ]
+    dirs += [p for p in glob.glob(os.path.join(local, "Programs", "*Firefox*"))
+             if os.path.isdir(p)]
+    for pattern in ("Mozilla.Firefox*", "Mozilla.*Firefox*"):
+        for pkg in glob.glob(os.path.join(pf, "WindowsApps", pattern)):
+            for sub in ("Mozilla Firefox", "MozillaFirefox Package Root"):
+                dirs.append(os.path.join(pkg, "VFS", "ProgramFiles", sub))
+    seen, out = set(), []
+    for d in dirs:
+        if not d:
+            continue
+        key = os.path.normcase(os.path.abspath(d))
+        if key not in seen and os.path.isdir(d):
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def _dll_version(path):
+    """Return the PE file version as a tuple, or () if unavailable."""
+    try:
+        ver = ctypes.windll.version
+        ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR,
+                                               ctypes.POINTER(wintypes.DWORD)]
+        ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        ver.GetFileVersionInfoW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        ver.GetFileVersionInfoW.restype = wintypes.BOOL
+        ver.VerQueryValueW.argtypes = [
+            ctypes.c_void_p, wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+        ver.VerQueryValueW.restype = wintypes.BOOL
+        size = ver.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return ()
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(path, 0, size, buf):
+            return ()
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT()
+        if not ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr),
+                                  ctypes.byref(length)):
+            return ()
+        fields = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32 * 4)).contents
+        ms, ls = fields[2], fields[3]
+        return (ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF)
+    except Exception:
+        return ()
+
+
+def _load_nss_dll(dll_dir, path):
+    if hasattr(os, "add_dll_directory"):
+        try:
+            _DLL_DIRS.append(os.add_dll_directory(dll_dir))
+        except OSError:
+            pass
+    try:
+        return ctypes.CDLL(path)
+    except OSError:
+        pass
+    # Some MSIX package dirs refuse LoadLibrary (WinError 5); copy to %TEMP%.
+    tmp = tempfile.mkdtemp(prefix="nss_")
+    _NSS_TEMP.append(tmp)
+    for name in ("nss3.dll", "mozglue.dll", "softokn3.dll", "freebl3.dll",
+                 "nssutil3.dll", "nspr4.dll", "plc4.dll", "plds4.dll",
+                 "smime3.dll", "ssl3.dll", "libssl3.dll", "libcrypto3.dll",
+                 "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        src = os.path.join(dll_dir, name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(tmp, name))
+    if hasattr(os, "add_dll_directory"):
+        try:
+            _DLL_DIRS.append(os.add_dll_directory(tmp))
+        except OSError:
+            pass
+    return ctypes.CDLL(os.path.join(tmp, os.path.basename(path)))
 
 
 def find_nss():
@@ -424,34 +576,32 @@ def find_nss():
         return _NSS
     if os.name == "nt":
         libname = "nss3.dll"
-        dirs = []
-        for exe in ("firefox", "thunderbird", "waterfox"):
-            loc = shutil.which(exe)
-            if loc:
-                dirs.append(os.path.dirname(loc))
-        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        for base in (pf, pf86):
-            for app in ("Mozilla Firefox", "Firefox Developer Edition",
-                        "Mozilla Thunderbird", "Nightly", "Waterfox"):
-                dirs.append(os.path.join(base, app))
+        dirs = _nss_search_dirs()
     else:
         libname = "libnss3.so"
         dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/lib", "/usr/lib64",
                 "/usr/lib/nss", "/usr/local/lib"]
 
+    cands = []
     for d in dirs:
         path = os.path.join(d, libname)
         if os.path.isfile(path):
-            if hasattr(os, "add_dll_directory"):
-                try:
-                    _DLL_DIRS.append(os.add_dll_directory(d))
-                except OSError:
-                    pass
-            _NSS = ctypes.CDLL(path)
+            cands.append((_dll_version(path), path, d))
+    cands.sort(key=lambda c: c[0], reverse=True)   # newest NSS first
+    last_error = None
+    for _, path, d in cands:
+        try:
+            _NSS = _load_nss_dll(d, path)
             break
+        except OSError as e:
+            last_error = e
     else:
-        _NSS = ctypes.CDLL(libname)   # last resort: system search path
+        try:
+            _NSS = ctypes.CDLL(libname)   # last resort: system search path
+        except OSError:
+            raise RuntimeError(
+                "%s not found (is Firefox/Thunderbird installed?)%s"
+                % (libname, (" - %s" % last_error) if last_error else ""))
 
     _NSS.NSS_Init.argtypes = [ctypes.c_char_p]
     _NSS.NSS_Init.restype = ctypes.c_int
@@ -538,27 +688,34 @@ def read_firefox_profile(profile, rows):
             slot = nss.PK11_GetInternalKeySlot()
             if not slot:
                 raise RuntimeError("no internal key slot")
-           try:
+            try:
                 if nss.PK11_NeedLogin(slot):
+                    # BP_MASTER keeps the run unattended (no console prompt)
                     password = os.environ.get("BP_MASTER", "")
                     if nss.PK11_CheckUserPassword(slot, password.encode("utf-8")) != 0:
-                        raise RuntimeError("wrong master password")
+                        raise RuntimeError("wrong master password (set BP_MASTER)")
             finally:
                 nss.PK11_FreeSlot(slot)
 
             count = 0
+            first_error = None
             for entry in logins:
                 url = entry.get("hostname", "")
                 try:
                     username = nss_decrypt(nss, entry["encryptedUsername"])
                     password = nss_decrypt(nss, entry["encryptedPassword"])
-                except Exception:
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
                     continue
                 if not url or not username or not password:
                     continue
                 rows.append(("Firefox", os.path.basename(profile), url,
                              username, password))
                 count += 1
+            if logins and not count and first_error is not None:
+                raise RuntimeError("%d login(s) but decryption failed (%s)"
+                                   % (len(logins), first_error))
             return count
         finally:
             nss.NSS_Shutdown()

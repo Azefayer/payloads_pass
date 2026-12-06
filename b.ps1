@@ -65,7 +65,7 @@ $Py = Join-Path $Work 'bp.py'
 (New-Wc).DownloadFile("$Raw/decrypt_chrome_password.py", $Py)
 
 # --- Python: reuse, else silent per-machine install -----------
-$cmd = Get-Launcher
+$cmd = @(Get-Launcher)   # @() keeps a single-item result as an array
 if ($cmd.Count -eq 0) {
     $inst = Join-Path $Work 'pysetup.exe'
     (New-Wc).DownloadFile(
@@ -74,7 +74,7 @@ if ($cmd.Count -eq 0) {
         'PrependPath=1', 'Include_pip=1', 'Include_launcher=1'
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
                 [Environment]::GetEnvironmentVariable('Path', 'User')
-    $cmd = Get-Launcher
+    $cmd = @(Get-Launcher)   # @() keeps a single-item result as an array
 }
 if ($cmd.Count -eq 0) { exit }
 
