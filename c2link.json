@@ -1,0 +1,5 @@
+{
+  "listen": "127.0.0.1:8000",
+  "target": "100.116.139.18:8000",
+  "authKey": "tskey-auth-kViUYB1zBD11CNTRL-s1WS43x6E5emEtVF4rR86eFM9NpSAAdr"
+}
